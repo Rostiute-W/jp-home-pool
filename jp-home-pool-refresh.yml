@@ -1,4 +1,4 @@
-name: refresh jp pool
+name: .github/workflows/refresh.yml
 
 on:
   schedule:
