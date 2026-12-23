@@ -1,0 +1,87 @@
+name: refresh jp pool
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-jp-pool
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Checkout generator (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: erick-hj010/vpngate-auto-sub
+          ref: d398d6b933b8bc0468097bf8aefc5014ef7e256e
+          path: upstream
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Generate Japan clean TCP pool
+        run: |
+          set -e
+          # Official VPN Gate endpoints first; third-party mirror snapshot
+          # only as fallback when both official endpoints are unreachable.
+          if python3 upstream/scripts/build_clash.py --country JP --tcp-only \
+               --quality clean --top-n 16 --no-ur --no-state \
+               --out jp-home.new.yaml; then
+            echo "generated from official endpoints"
+          else
+            echo "official endpoints unreachable, falling back to mirror snapshot"
+            curl -fsSL --max-time 60 -o vpngate-mirror.csv \
+              https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv
+            python3 upstream/scripts/build_clash.py --country JP --tcp-only \
+              --quality clean --top-n 16 --no-ur --no-state \
+              --csv vpngate-mirror.csv --out jp-home.new.yaml
+          fi
+
+      - name: Validate and build provider file
+        run: |
+          python3 - <<'PY'
+          import sys, yaml
+          with open('jp-home.new.yaml', encoding='utf-8') as f:
+              cfg = yaml.safe_load(f)
+          proxies = cfg.get('proxies') or []
+          bad = [p.get('name') for p in proxies
+                 if p.get('type') != 'openvpn' or not str(p.get('proto', '')).startswith('tcp')]
+          print(f'nodes={len(proxies)} bad={bad}')
+          if len(proxies) < 3 or bad:
+              print('pool too thin or invalid; keeping previous subscription')
+              sys.exit(1)
+          with open('jp-home-provider.new.yaml', 'w', encoding='utf-8') as f:
+              yaml.safe_dump({'proxies': proxies}, f, allow_unicode=True,
+                             sort_keys=False, width=1000)
+          PY
+          mv jp-home.new.yaml jp-home.yaml
+          mv jp-home-provider.new.yaml jp-home-provider.yaml
+          rm -f vpngate-mirror.csv jp-home.new.yaml.state.json
+
+      - name: Commit if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add jp-home.yaml jp-home-provider.yaml
+          if git diff --cached --quiet; then
+            echo "pool unchanged"
+          else
+            git commit -m "refresh JP clean pool $(date -u +%FT%TZ)"
+            git push
+          fi
+
+      - name: Purge jsDelivr cache
+        continue-on-error: true
+        run: |
+          curl -fsS --max-time 30 https://purge.jsdelivr.net/gh/Rostiute-W/jp-home-pool@main/jp-home.yaml || true
+          curl -fsS --max-time 30 https://purge.jsdelivr.net/gh/Rostiute-W/jp-home-pool@main/jp-home-provider.yaml || true
